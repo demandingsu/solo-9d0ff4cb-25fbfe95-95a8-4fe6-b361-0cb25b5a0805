@@ -1,0 +1,120 @@
+========================================================================
+巡展保养步骤单 API —— 端到端自测
+========================================================================
+
+== 场景 0：服务、/docs 与种子数据 ==
+  [PASS] SQLite 文件由应用创建
+  [PASS] GET /docs → 200 且为 Swagger 页面
+  [PASS] HTTP 200 GET /openapi.json
+  [PASS] OpenAPI 包含路径 /api/corrections
+  [PASS] OpenAPI 包含路径 /api/orders
+  [PASS] OpenAPI 包含路径 /api/orders/{order_id}/items/{step_code}/report
+  [PASS] OpenAPI 包含路径 /api/admin/reset
+  [PASS] HTTP 200 GET /api/health
+  [PASS] health status=ok
+  [PASS] HTTP 200 GET /api/batches
+  [PASS] 种子批次 10 个 (B01..B10)
+  [PASS] B05 序号=5（闭区间比较基准）
+  [PASS] HTTP 200 GET /api/steps
+  [PASS] 步骤目录 4 步且顺序正确
+  [PASS] HTTP 200 GET /api/cabinets
+  [PASS] 种子展柜 CAB-201 属于批次 B05
+  [PASS] HTTP 200 GET /api/drafts
+  [PASS] 每步 1 份通用稿（共 4 份，范围不限）
+
+== 场景 1：批次交叠 / 闭区间边界 / 领单冲突 / 失败回滚 / 解冲突 ==
+  [PASS] HTTP 201 POST /api/cabinets
+  [PASS] HTTP 201 POST /api/cabinets
+  [PASS] HTTP 201 POST /api/cabinets
+  [PASS] HTTP 201 POST /api/cabinets
+  [PASS] HTTP 201 POST /api/cabinets
+  [PASS] HTTP 201 POST /api/cabinets
+  [PASS] HTTP 201 POST /api/cabinets
+  [PASS] HTTP 201 POST /api/corrections
+  [PASS] 更正 T-C1 落库为 correction 稿
+  [PASS] T-C1 记录 1 条范围级替代
+  [PASS] 闭区间含首：B02 → 唯一 T-C1
+  [PASS] 闭区间含尾：B08 → 唯一 T-C1
+  [PASS] 区间内 B05 → 唯一 T-C1
+  [PASS] 区间外 B09 → 通用稿 D-POWER-G01 仍有效
+  [PASS] 区间外 B01 → 通用稿 D-POWER-G01 仍有效
+  [PASS] HTTP 201 POST /api/corrections
+  [PASS] 交叠区 B05 → conflict 且列出 T-C1/T-C2（排序）
+  [PASS] 端点交叠 B08（C1 尾 + C2 首）→ conflict
+  [PASS] 非交叠 B02 → 仍唯一 T-C1
+  [PASS] 非交叠 B09 → 唯一 T-C2
+  [PASS] 闭区间含尾 B10 → 唯一 T-C2
+  [PASS] B01 不受两份更正影响 → 通用稿
+  [PASS] 同柜其他步骤（GLASS）不受 POWER 交叠影响
+  [PASS] HTTP 201 POST /api/orders
+  [PASS] 领单后 POWER status=pending（待验）
+  [PASS] 领单后 POWER resolve_state=conflict
+  [PASS] 冲突稿号 = [T-C1, T-C2]
+  [PASS] 冲突步 can_report=false（暂停报验）
+  [PASS] 无冲突步骤 LIGHT 取通用稿且可报验
+  [PASS] 预期错误 (400, 409, 422) code=step_not_reportable POST /api/orders/1/items/POWER/report
+  [PASS] 409 响应回列当下冲突稿号
+  [PASS] 预期错误 (400, 409, 422) code=step_not_reportable POST /api/orders/1/items/POWER/report
+  [PASS] HTTP 200 POST /api/orders/1/items/LIGHT/report
+  [PASS] LIGHT 报验记录稿号正确
+  [PASS] 预期错误 (400, 409, 422) code=range_outside_replaced POST /api/corrections
+  [PASS] 预期错误 (400, 409, 422) code=step_mismatch POST /api/corrections
+  [PASS] 预期错误 (400, 409, 422) code=draft_not_found POST /api/corrections
+  [PASS] 预期错误 (400, 409, 422) code=invalid_range POST /api/corrections
+  [PASS] 预期错误 (400, 409, 422) code=draft_no_exists POST /api/corrections
+  [PASS] 预期错误 (422,) POST /api/corrections
+  [PASS] 6 次失败发布后稿库数量不变（原子回滚）
+  [PASS] 失败稿号均未落库
+  [PASS] 失败发布后报验记录数量不变
+  [PASS] 失败发布沿用原单：POWER 仍为 [T-C1,T-C2] 冲突
+  [PASS] 失败发布沿用进度：LIGHT 仍 reported
+  [PASS] HTTP 201 POST /api/corrections
+  [PASS] 发布 T-C3 的重算明细包含本单 POWER：conflict→unique/T-C3
+  [PASS] 领单冲突项恢复唯一稿 T-C3 且可报验
+  [PASS] 范围级替代语义：T-C3 只管 B05；B08 处 T-C1/T-C2 仍冲突
+  [PASS] B05 当下唯一稿为 T-C3
+  [PASS] 预期错误 (400, 409, 422) code=draft_mismatch POST /api/orders/1/items/POWER/report
+  [PASS] HTTP 200 POST /api/orders/1/items/POWER/report
+  [PASS] 按当下唯一 T-C3 报验后 POWER=reported
+  [PASS] HTTP 201 POST /api/batches
+  [PASS] 预期错误 (400, 409, 422) code=batch_exists POST /api/batches
+  [PASS] HTTP 201 POST /api/drafts
+
+== 场景 2：领单后换稿 / 已报验转回待验 / 其余保留 / 再冲突 / 持久化 ==
+  [PASS] HTTP 201 POST /api/cabinets
+  [PASS] HTTP 201 POST /api/orders
+  [PASS] 领单时 POWER/LIGHT 均取通用稿
+  [PASS] HTTP 200 POST /api/orders/1/items/POWER/report
+  [PASS] HTTP 200 POST /api/orders/1/items/LIGHT/report
+  [PASS] 两份报验记录落库
+  [PASS] HTTP 201 POST /api/corrections
+  [PASS] 发布后仅 POWER 一项发生重算变化（共 1 条）
+  [PASS] 已报验 POWER 换稿：reported→pending 且新稿 S1
+  [PASS] POWER 已转回待验并指向新稿 S1
+  [PASS] POWER 最近报验稿号保留为旧稿 D-POWER-G01（历史可追溯）
+  [PASS] 其余步骤 LIGHT 保留 reported 进度
+  [PASS] 旧报验记录仍在（不被更正删除）
+  [PASS] 预期错误 (400, 409, 422) code=draft_mismatch POST /api/orders/1/items/POWER/report
+  [PASS] HTTP 200 POST /api/orders/1/items/POWER/report
+  [PASS] 按新稿报验后记录增至 3 条，最新稿号 S1
+  [PASS] HTTP 201 POST /api/corrections
+  [PASS] 已报验(S1)步骤遇冲突：reported→pending 且 resolve=conflict
+  [PASS] 单据上 POWER 已转回待验但处于冲突暂停
+  [PASS] 预期错误 (400, 409, 422) code=step_not_reportable POST /api/orders/1/items/POWER/report
+  [PASS] 预期错误 (400, 409, 422) code=range_outside_replaced POST /api/corrections
+  [PASS] 失败发布后冲突稿集合不变
+  [PASS] 失败发布后报验记录仍为 3 条
+  [PASS] HTTP 201 POST /api/corrections
+  [PASS] S3 发布后 POWER 恢复唯一 S3
+  [PASS] HTTP 200 POST /api/orders/1/items/POWER/report
+  [PASS] S3 报验成功，记录共 4 条
+  [PASS] 自测数据库文件存在且非空
+  [PASS] HTTP 200 GET /api/orders/1
+  [PASS] 重启客户端后单据仍在：POWER=reported/S-POWER-S3
+  [PASS] 重启后 LIGHT 进度保留
+  [PASS] 重启后 4 条报验记录完整
+  [PASS] 重启后更正稿 S1/S2/S3 均在稿库
+
+========================================================================
+结果：107 项通过，0 项失败
+========================================================================

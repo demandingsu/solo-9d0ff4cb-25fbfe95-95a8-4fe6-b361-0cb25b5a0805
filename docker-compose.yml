@@ -1,0 +1,27 @@
+services:
+  step-api:
+    build: .
+    image: tour-exhibit-step-api:1.0.0
+    container_name: tour-exhibit-step-api
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库文件放在命名卷中，容器重建后数据保留
+      STEP_DB_PATH: /data/step_sheet.db
+    volumes:
+      - step-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3); raise SystemExit(0 if r.status==200 else 1)"
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 5
+
+volumes:
+  step-data:
+    name: tour-exhibit-step-data

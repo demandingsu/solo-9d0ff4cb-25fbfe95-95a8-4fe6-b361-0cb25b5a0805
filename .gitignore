@@ -1,0 +1,23 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 本地 SQLite 数据与运行日志
+/data/
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
+
+# 自测产生的输出快照
+tests/*_output.txt
