@@ -523,6 +523,223 @@ def scenario_swap_and_persist() -> None:
                   {"S-POWER-S1", "S-POWER-S2", "S-POWER-S3"} <= nos, str(sorted(nos)))
 
 
+def scenario_plain_draft_and_consistency() -> None:
+    print("\n== 场景 3：普通稿发稿联动重算 / 失败原子 / 列表读一致性 ==")
+    with fresh_client() as (c, _):
+        ok(c.post("/api/cabinets", json={"cabinet_no": "T-PD", "batch_code": "B05"}), 201)
+        # 同柜两张单，验证一次列表查询中两单始终对应同一份已生效状态
+        o1 = ok(c.post("/api/orders", json={"cabinet_no": "T-PD"}), 201)["id"]
+        o2 = ok(c.post("/api/orders", json={"cabinet_no": "T-PD"}), 201)["id"]
+
+        r = c.post(f"/api/orders/{o1}/items/POWER/report",
+                   json={"draft_no": "D-POWER-G01", "inspector": "自测"})
+        ok(r, 200)
+        recs_before = len(c.get(f"/api/orders/{o1}/records").json()["records"])
+        drafts_before = len(c.get("/api/drafts").json())
+
+        # 普通批次稿 B04-B06 覆盖本柜 B05，与通用稿交叠 -> 冲突
+        r = c.post("/api/drafts", json={
+            "draft_no": "T-PD-S1", "step_code": "POWER",
+            "title": "普通批次稿 B04-B06", "content": "plain",
+            "range_start_batch": "B04", "range_end_batch": "B06",
+            "kind": "scoped", "created_by": "selftest",
+        })
+        j = ok(r, 201)
+        check("普通稿发布响应带重算明细 changes",
+              bool(j and j.get("changes_count", 0) >= 1), str(j))
+        chg = [x for x in j["changes"] if x["order_id"] == o1 and x["step_code"] == "POWER"]
+        check("已报验 POWER 因普通稿冲突：reported→pending/conflict",
+              len(chg) == 1 and chg[0]["from_status"] == "reported"
+              and chg[0]["to_status"] == "pending"
+              and chg[0]["to_resolve_state"] == "conflict"
+              and chg[0]["conflict_draft_nos"] == ["D-POWER-G01", "T-PD-S1"],
+              str(chg))
+
+        # 两张单都必须立刻反映同一份冲突状态（不允许一单一新稿、一单旧稿）
+        for oid in (o1, o2):
+            d = c.get(f"/api/orders/{oid}").json()
+            p = item_of(d, "POWER")
+            check(f"单 {oid} POWER 退回待验且列出冲突稿号",
+                  p["status"] == "pending" and p["resolve_state"] == "conflict"
+                  and p["conflict_draft_nos"] == ["D-POWER-G01", "T-PD-S1"]
+                  and p["can_report"] is False, str(p))
+            check(f"单 {oid} 汇总与明细一致（conflict=1, reported 不含 POWER）",
+                  d["summary"]["conflict"] == 1
+                  and sum(1 for i in d["items"]
+                          if i["resolve_state"] == "conflict") == d["summary"]["conflict"]
+                  and sum(1 for i in d["items"]
+                          if i["status"] == "reported") == d["summary"]["reported"],
+                  str(d["summary"]))
+
+        # 报验记录与历史指针保留
+        check("冲突后报验记录条数不变",
+              len(c.get(f"/api/orders/{o1}/records").json()["records"]) == recs_before)
+        p = item_of(c.get(f"/api/orders/{o1}").json(), "POWER")
+        check("reported_draft_no 历史指针保留为 D-POWER-G01",
+              p["reported_draft_no"] == "D-POWER-G01", str(p))
+
+        # 列表接口：同柜两单解析结果必须完全一致
+        lst = c.get("/api/orders?cabinet_no=T-PD").json()
+        by_id = {o["id"]: item_of(o, "POWER") for o in lst}
+        check("列表中同柜两单 POWER 状态一致（同一份已生效状态）",
+              by_id[o1]["resolve_state"] == by_id[o2]["resolve_state"] == "conflict"
+              and by_id[o1]["conflict_draft_nos"] == by_id[o2]["conflict_draft_nos"]
+              == ["D-POWER-G01", "T-PD-S1"], str(by_id))
+        for o in lst:
+            calc_rep = sum(1 for i in o["items"] if i["status"] == "reported")
+            check(f"列表单 {o['id']} 汇总 reported 与明细一致",
+                  calc_rep == o["summary"]["reported"], str(o["summary"]))
+
+        # 冲突态报验被 409 拦截并回列稿号
+        body = expect_error(
+            c.post(f"/api/orders/{o1}/items/POWER/report",
+                   json={"draft_no": "D-POWER-G01"}),
+            code="step_not_reportable")
+        check("普通稿冲突 409 回列两份稿号",
+              bool(body and body["error"]["resolution"]["draft_nos"]
+                   == ["D-POWER-G01", "T-PD-S1"]), str(body))
+
+        # 未受影响步骤（LIGHT）进度保留
+        r = c.post(f"/api/orders/{o1}/items/LIGHT/report",
+                   json={"draft_no": "D-LIGHT-G01", "inspector": "自测"})
+        ok(r, 200)
+        r = c.post("/api/drafts", json={
+            "draft_no": "T-PD-GLASS", "step_code": "GLASS",
+            "title": "玻璃普通稿 B01-B02（不影响 B05 柜）",
+            "range_start_batch": "B01", "range_end_batch": "B02",
+            "kind": "scoped"})
+        ok(r, 201)
+        l = item_of(c.get(f"/api/orders/{o1}").json(), "LIGHT")
+        check("不涉及本柜批次的普通稿：LIGHT 报验进度保留 reported",
+              l["status"] == "reported" and l["reported_draft_no"] == "D-LIGHT-G01", str(l))
+
+        # ---- 普通稿发布失败（稿号重复 409）原子回滚：原稿与原进度不变 ----
+        expect_error(c.post("/api/drafts", json={
+            "draft_no": "T-PD-S1", "step_code": "POWER",
+            "title": "重复稿号应失败",
+            "range_start_batch": "B01", "range_end_batch": "B02",
+            "kind": "scoped"}), code="draft_no_exists")
+        # 此前成功新增 T-PD-S1 与 T-PD-GLASS 两份；失败稿不得落库
+        check("失败后稿库数量不变（失败稿未落库）",
+              len(c.get("/api/drafts").json()) == drafts_before + 2)
+        p = item_of(c.get(f"/api/orders/{o1}").json(), "POWER")
+        check("失败后原冲突状态与稿号集合不变",
+              p["resolve_state"] == "conflict"
+              and p["conflict_draft_nos"] == ["D-POWER-G01", "T-PD-S1"], str(p))
+
+        # ---- 普通稿不覆盖本柜批次：不改变该单解析，既有进度保留 ----
+        ok(c.post("/api/cabinets", json={"cabinet_no": "T-PD2", "batch_code": "B09"}), 201)
+        o3 = ok(c.post("/api/orders", json={"cabinet_no": "T-PD2"}), 201)["id"]
+        ok(c.post(f"/api/orders/{o3}/items/CLIMATE/report",
+                  json={"draft_no": "D-CLIMATE-G01"}), 200)
+        # 普通稿范围 B08-B10 覆盖 B09 -> 与全批次通用稿在 B09 交叠冲突
+        r = c.post("/api/drafts", json={
+            "draft_no": "T-PD-CLIM", "step_code": "CLIMATE",
+            "title": "温湿度普通稿 B08-B10（覆盖 B09，与通用稿交叠）",
+            "range_start_batch": "B08", "range_end_batch": "B10",
+            "kind": "scoped"})
+        j = ok(r, 201)
+        chg = [x for x in j["changes"] if x["order_id"] == o3 and x["step_code"] == "CLIMATE"]
+        check("已报验 CLIMATE 被普通稿冲突：reported→pending/conflict 并列稿号",
+              len(chg) == 1 and chg[0]["from_status"] == "reported"
+              and chg[0]["to_status"] == "pending"
+              and chg[0]["to_resolve_state"] == "conflict"
+              and chg[0]["conflict_draft_nos"] == ["D-CLIMATE-G01", "T-PD-CLIM"], str(chg))
+        cl = item_of(c.get(f"/api/orders/{o3}").json(), "CLIMATE")
+        check("冲突后 can_report=false 且历史报验指针保留",
+              cl["can_report"] is False and cl["status"] == "pending"
+              and cl["reported_draft_no"] == "D-CLIMATE-G01", str(cl))
+        # 冲突期间任一份稿报验都被 step_not_reportable 拦截
+        expect_error(c.post(f"/api/orders/{o3}/items/CLIMATE/report",
+                            json={"draft_no": "D-CLIMATE-G01"}),
+                     code="step_not_reportable")
+        expect_error(c.post(f"/api/orders/{o3}/items/CLIMATE/report",
+                            json={"draft_no": "T-PD-CLIM"}),
+                     code="step_not_reportable")
+        recs = c.get(f"/api/orders/{o3}/records").json()["records"]
+        check("冲突拒收不新增报验记录，原记录保留",
+              len(recs) == 1 and recs[0]["draft_no"] == "D-CLIMATE-G01", str(recs))
+
+        # 范围完全不涉及 B09 的普通稿（B01-B02）不得影响该单
+        r = c.post("/api/drafts", json={
+            "draft_no": "T-PD-CLIM-FAR", "step_code": "CLIMATE",
+            "title": "温湿度普通稿 B01-B02（不覆盖 B09）",
+            "range_start_batch": "B01", "range_end_batch": "B02",
+            "kind": "scoped"})
+        ok(r, 201)
+        cl = item_of(c.get(f"/api/orders/{o3}").json(), "CLIMATE")
+        check("不覆盖本柜批次的普通稿不改变冲突集合",
+              cl["resolve_state"] == "conflict"
+              and cl["conflict_draft_nos"] == ["D-CLIMATE-G01", "T-PD-CLIM"], str(cl))
+
+
+def scenario_legacy_upgrade() -> None:
+    print("\n== 场景 4：旧库升级——纠正失真条目并保留报验记录/未受影响进度 ==")
+    import sqlite3
+
+    tmp = tempfile.mkdtemp(prefix="step-upgrade-")
+    db_path = Path(tmp) / "legacy.db"
+    os.environ["STEP_DB_PATH"] = str(db_path)
+
+    # 第一步：用当前应用建一个“正常”库——领单并按通用稿报验
+    with TestClient(app) as c:
+        c.post("/api/admin/reset")
+        oid = c.post("/api/orders",
+                     json={"cabinet_no": "CAB-201"}).json()["id"]  # B05
+        ok(c.post(f"/api/orders/{oid}/items/POWER/report",
+                  json={"draft_no": "D-POWER-G01", "inspector": "旧库员"}), 200)
+        ok(c.post(f"/api/orders/{oid}/items/LIGHT/report",
+                  json={"draft_no": "D-LIGHT-G01", "inspector": "旧库员"}), 200)
+        recs_before = c.get(f"/api/orders/{oid}/records").json()["records"]
+
+    # 第二步：模拟“旧版本”行为——直接插入普通批次稿（不重算订单），
+    # 制造 reported/unique 的失真快照（旧版本 create_plain_draft 的效果）。
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    b04 = conn.execute("SELECT seq FROM batches WHERE code='B04'").fetchone()[0]
+    b06 = conn.execute("SELECT seq FROM batches WHERE code='B06'").fetchone()[0]
+    conn.execute(
+        """INSERT INTO drafts(draft_no, step_code, kind, title, content,
+                              range_start_seq, range_end_seq, created_by)
+           VALUES (?, 'POWER', 'scoped', ?, 'legacy-plain', ?, ?, 'legacy')""",
+        ("LEGACY-PLAIN-01", "旧版本普通稿 B04-B06", b04, b06),
+    )
+    conn.commit()
+    # 确认失真：条目仍 reported/unique 指向通用稿，但实际已两稿冲突
+    row = conn.execute(
+        "SELECT status, resolve_state, active_draft_no FROM order_items "
+        "WHERE order_id=? AND step_code='POWER'", (oid,)).fetchone()
+    check("升级前构造出失真快照（reported/unique 旧稿）",
+          row["status"] == "reported" and row["resolve_state"] == "unique"
+          and row["active_draft_no"] == "D-POWER-G01", str(dict(row)))
+    conn.close()
+
+    # 第三步：重新启动应用 → lifespan 自动升级纠正
+    with TestClient(app) as c2:
+        d = c2.get(f"/api/orders/{oid}").json()
+        p = item_of(d, "POWER")
+        check("升级后失真 POWER 退回待验并标记冲突、列出稿号",
+              p["status"] == "pending" and p["resolve_state"] == "conflict"
+              and p["conflict_draft_nos"] == ["D-POWER-G01", "LEGACY-PLAIN-01"]
+              and p["can_report"] is False, str(p))
+        check("升级后历史报验指针保留",
+              p["reported_draft_no"] == "D-POWER-G01", str(p))
+        light = item_of(d, "LIGHT")
+        check("升级后未受影响的 LIGHT 进度仍 reported",
+              light["status"] == "reported"
+              and light["reported_draft_no"] == "D-LIGHT-G01", str(light))
+        recs_after = c2.get(f"/api/orders/{oid}/records").json()["records"]
+        check("升级后报验记录完整保留（条数与稿号不变）",
+              len(recs_after) == len(recs_before)
+              and [r["draft_no"] for r in recs_after]
+              == [r["draft_no"] for r in recs_before], str(recs_after))
+        # 升级幂等：再查一次不应再产生变化（无异常即可，状态保持）
+        d2 = c2.get(f"/api/orders/{oid}").json()
+        check("升级幂等：再次查询冲突状态稳定",
+              item_of(d2, "POWER")["resolve_state"] == "conflict"
+              and item_of(d2, "LIGHT")["status"] == "reported", str(d2["summary"]))
+
+
 def main() -> int:
     print("=" * 72)
     print("巡展保养步骤单 API —— 端到端自测")
@@ -530,6 +747,8 @@ def main() -> int:
     scenario_smoke()
     scenario_overlap()
     scenario_swap_and_persist()
+    scenario_plain_draft_and_consistency()
+    scenario_legacy_upgrade()
     print("\n" + "=" * 72)
     print(f"结果：{PASS} 项通过，{FAIL} 项失败")
     if FAILURES:

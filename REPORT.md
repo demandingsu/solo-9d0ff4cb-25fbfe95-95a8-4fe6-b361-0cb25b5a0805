@@ -1,201 +1,190 @@
-# 交付报告：巡展保养员按柜号领步骤单（FastAPI + SQLite + Docker Compose）
+# 交付报告：巡展保养员步骤单 —— 普通稿联动重算 / 查单读一致性 / 旧库升级修复
 
-日期：2026-12-04　工作目录：`/workspace`　分支：`main`（基线提交 `6e86c90 initial: platform archive`）
+日期：2026-12-04　工作目录：`/workspace`　分支：`main`（基线提交 `4f9d1b1 initial: platform archive`）
+
+本次在既有“按柜号领步骤单”服务上做缺陷修复，不改变既有 API 路径与数据模型，
+只修正**发稿联动、读一致性、旧库失真**三类问题，并补齐并发健壮性。
 
 ---
 
-## 一、需求理解与实现对照
+## 一、问题定位（修复前实测复现）
 
-| 需求（原话要点） | 实现位置 | 落地方式 |
-|---|---|---|
-| 巡展保养员按柜号领步骤单 | `POST /api/orders`（`app/main.py`）、`services.create_order` | 入参 `cabinet_no`；建单时按步骤目录逐步解析稿，返回整单与每步状态 |
-| FastAPI 做 API | `app/main.py`（306 行） | FastAPI 0.115.6，路由按 4 个 tag 分组，自动 OpenAPI |
-| SQLite 保存出厂批次、步骤稿、报验记录 | `app/db.py`（232 行） | 8 张表：`batches / steps / cabinets / drafts / supersessions / orders / order_items / inspection_records`，外键开启，索引齐全 |
-| 每步先发通用稿 | `db.SEED_GENERIC_DRAFTS` + `seed_demo` | 4 个步骤各 1 份 `kind='generic'`、适用范围 NULL=全批次的通用稿（`D-POWER-G01` 等），启动幂等播种 |
-| 更正稿仅在给定批次范围内替代点名的一份或多份同一步旧稿 | `POST /api/corrections`、`supersessions` 表、`resolve_effective_drafts` | 更正稿自带闭区间；`replace_draft_nos` 点名 ≥1 份旧稿；替代关系按**范围级**落库（old/new/区间），解析时用 `NOT EXISTS` 按批次判定旧稿是否在该批次被替代 |
-| 范围含首尾批次 | 全部区间比较用 `<= / >=`（seq 整数） | 自测专测 B02（C1 起）、B08（C1 止/C2 起）、B10（C2 止）等端点 |
-| 范围须落在每份被替代稿适用范围内 | `services.publish_correction` 校验 | 对每个点名旧稿做 `old_rs <= corr_rs and corr_re <= old_re`（NULL 端按 ±∞），违反返回 `400 range_outside_replaced` 并回带双方范围 |
-| 领单时取本柜批次适用且未被替代的稿；余下多份列出冲突稿号、暂停该步报验 | `create_order` + `item_to_dict` + `submit_report` | 解析结果分 `unique / conflict / no_draft`；冲突项 `resolve_state=conflict`、`conflict_draft_nos=[...]`、`can_report=false`；报验接口实时重算，非唯一即 `409 step_not_reportable` 并回列稿号 |
-| 报验只收该柜该步当下唯一可用的稿号 | `services.submit_report` | 每次报验实时解析（不以领单快照为准）：非唯一→409；稿号不等→`409 draft_mismatch` 并回带 `expected_draft_no`；通过才追加 `inspection_records` 并把项置 `reported` |
-| 更正发布后，已报验步骤若换稿或遇冲突就转回待验，其余步骤保留进度 | `reevaluate_all_items`（与发布同事务） | 遍历全部单据条目：reported 且仍是同一份唯一稿→保留 `reported`；换稿→`pending`+新 `active_draft_no`；冲突/无稿→`pending`+`resolve_state` 标记并暂停；未命中条目不更新。响应 `changes[]` 逐条给出 from/to 与中文原因 |
-| 发稿失败则沿用原单与进度 | `publish_correction` 事务 + 自测 | 全部语义校验在任何写入前完成；写入与重算在一个事务，异常 `rollback`。自测用 6 类非法发布验证稿库计数、单据状态、记录数全部不变 |
-| Docker Compose 启动，在 /docs 演示 | `Dockerfile`、`docker-compose.yml`、`app/static/swagger/` | `docker compose up --build` 暴露 8000、命名卷持久化 `/data`、健康检查；`/docs` 使用随镜像打包的 Swagger UI 5 资源（不依赖外网 CDN）；`scripts/demo.sh` 提供 21 步真实 HTTP 演示 |
-| 收尾核对实际改动，自测批次交叠和领单后换稿，写明实现、实测、余项 | 本报告 + `tests/selftest.py` + 日志快照 | 见下 |
+| 编号 | 缺陷 | 根因 | 现象 |
+|---|---|---|---|
+| B1 | 新增**普通批次稿**与通用稿冲突，旧步骤单仍显示「已报验」，再报却被拒 | `create_plain_draft` 只 `INSERT drafts` 后 `commit`，**不重算** `order_items`；只有更正稿触发 `reevaluate_all_items` | 单据条目仍是 `reported/unique/旧稿`、`summary.conflict=0`，但报验接口实时重算发现两稿冲突 → `409 step_not_reportable`，呈现“显示能报、报了被拒”的失真 |
+| B2 | 更正发布期间查列表，同柜两张单可能一张新稿、一张旧稿 | 读路径直接返回 `order_items` 存储快照，未与当下已生效稿对齐；多单/多步骤在不同语句读取，缺少同一事务边界 | 一次列表响应内各单条目可能对应发布前后不同状态，`summary` 也可能与明细不符 |
+| B3 | 旧库中已存在的失真步骤单不会自愈 | 无启动升级/迁移逻辑，历史快照永久停留 | 升级到新代码后，旧单仍显示过期状态，直到人工干预 |
 
-## 二、实际改动清单（本次新建，`git status` 均为未跟踪文件；未执行 commit）
+复现脚本 `tests/repro_bugs.py`：修复前 B1 明确失败（条目仍 `reported/unique`），
+修复后全部通过。
 
-```
-/workspace
-├── app/
-│   ├── __init__.py            # 包标识
-│   ├── db.py                  # SQLite schema(8 表+索引)、连接、幂等种子、演示重置
-│   ├── schemas.py             # 7 个 Pydantic v2 请求模型（含 min_length=1 替代清单）
-│   ├── services.py            # 777 行：范围解析/包含校验/领单/报验/更正事务/全量重算/预览
-│   ├── main.py                # 306 行：19 个路由、BizError 与 sqlite 异常处理、本地 /docs、中文首页
-│   └── static/swagger/        #  vendored Swagger UI 5：bundle.js(1,806,268B)+css(205,828B)
-├── tests/
-│   ├── selftest.py            # 544 行，107 项端到端断言（TestClient + 每场景临时 SQLite）
-│   ├── selftest_output.txt    # 最近一次自测完整输出快照（107 PASS）
-│   └── demo_run.log           # 真实 uvicorn 上 demo.sh 的 1025 行完整响应日志
-├── scripts/demo.sh            # 136 行，21 步 curl 全流程演示（含预期 4xx 断言式展示）
-├── Dockerfile                  # python:3.11-slim，钉依赖层缓存，HEALTHCHECK，CMD uvicorn
-├── docker-compose.yml         # 服务 step-api：8000:8000、STEP_DB_PATH=/data、命名卷、健康检查
-├── requirements.txt            # fastapi 0.115.6 / uvicorn[standard] 0.34.0 / pydantic 2.14.4 / httpx 0.28.1
-├── .dockerignore / .gitignore  # 排除 .venv、data、__pycache__、日志与输出快照
-├── README.md                   # 启动、演示、自测、API 一览与状态模型说明
-└── REPORT.md                   # 本报告
-```
+## 二、修复内容（代码改动）
 
-运行期产物（已被 `.gitignore` 忽略）：`.venv/`（65M，本机实测环境）、`data/step_sheet.db`（演示库）、`app/__pycache__/`。
+### 1. 普通稿与受影响步骤状态在同一事务一起生效（B1）
+`app/services.py::create_plain_draft` 改为「只读校验 → `BEGIN IMMEDIATE` →
+插入普通稿 → `reevaluate_items` 全量重算 → `commit`」，与更正稿完全同构：
 
-### 关键设计决策
+- 普通批次稿与通用稿/既有稿在某批次交叠 → 该步退回 `pending` + `resolve_state=conflict`，
+  `conflict_draft_nos` 列出全部冲突稿号，`can_report=false` 暂停报验；
+- 普通稿成为新的唯一可用稿（换稿）→ 退回 `pending` 指向新稿；
+- 已报验且当下仍是同一份唯一稿、以及未涉及的步骤 → 进度原样保留；
+- 任一校验/写入失败 → `rollback`，原稿、原单、原进度不变（错误码 `draft_publish_failed`）；
+- 响应在稿对象外附加 `changes[] / changes_count`，逐条给出 from/to 与中文原因。
 
-1. **批次用 `(code, seq)` 双字段**：API 与种子用可读批次号 `B01…B10`，闭区间比较用单调 `seq`，避免字符串排序错误；区间端点全部含首尾。
-2. **替代是“范围级”而非“稿级”**：`supersessions(old, new, rs, re)` 表达“更正 C 仅在该区间内替代 O”。因此同一份通用稿可被两份区间不同/交叠的更正分别替代；交叠区自然产生多稿冲突，正是需求要检测的情形；定点更正可以只在一个批次上同时替代两份冲突稿。
-3. **两维状态模型**：`order_items.status` 只表示作业进度 `pending=待验 / reported=已报验`（冲突暂停中的步骤按需求“转回待验”仍为 `pending`）；`resolve_state` 表示当下稿可用性 `unique/conflict/no_draft`；`can_report` 为派生布尔。报验权威判定在服务端实时重算，前端/单据快照只用于展示。
-4. **报验记录只追加**：更正回退不删改 `inspection_records` 与 `reported_draft_no` 历史指针，满足可追溯。
-5. **发布原子性**：校验只读先行，随后“插更正稿 → 插替代关系 → 重算全部条目 → commit”同一事务；任何异常 rollback 并转成 500/业务错误。
-6. **`/docs` 本地化**：默认 FastAPI 文档依赖 jsDelivr CDN；已把同版本 `swagger-ui-dist@5` 的 bundle/css 放入 `app/static` 并自定义 `/docs` 路由挂载，容器内与离线环境均可打开交互文档（实测资源 200、MIME 正确）。
+### 2. 统一的单条目重算内核（B1/B2/B3 共用）
+把原先只服务更正稿的重算逻辑抽成纯函数：
 
-## 三、实测结果（均在本沙箱真实执行）
+- `_desired_item_state(res, current)`：按当下解析（`unique/conflict/no_draft`）
+  与条目当前进度计算“应有状态”。规则集中一处，普通稿、更正稿、读时核对、旧库升级
+  全部复用，保证语义一致；**只改 `order_items` 快照，绝不触碰
+  `inspection_records` 报验记录与 `reported_draft_no` 历史指针**。
+- `_item_drifted / _load_item_rows / reevaluate_items`：支持全量或按单重算，
+  返回变化明细；`reevaluate_all_items` 保留为兼容别名。
 
-### 1. 环境准备
+### 3. 查单/列表读一致性核对（B2）
+- `GET /api/orders/{id}`：返回前 `reconcile_order_items` 在**单事务**内核对并校正
+  该单，再读出 `items` 与 `summary`，二者必然对应同一份已生效状态。
+- `GET /api/orders`：`list_orders` 在**一个 `BEGIN IMMEDIATE` 事务**内完成
+  “全量核对 → 逐单读取”，保证一次列表查询里同柜多张单、所有步骤与汇总都基于同一份
+  已生效状态，杜绝新旧稿混合视图。
+- 写事务统一 `BEGIN IMMEDIATE`（新增 `begin_immediate` 辅助），发布全程持写锁、
+  原子提交；读连接在提交前后都只能看到完整状态。
 
-- OS：Linux 6.8（Debian 系），Python **3.11.2**；用户 uid=1001，**无 root/sudo**；初始无 pip、无 FastAPI、无 Docker。
-- 网络可达 PyPI（`pypi.org` 返回 200）。用 `python3 -m venv --without-pip` + 官方 `get-pip.py` 引导出 `/workspace/.venv`，并按 `requirements.txt` 钉版安装成功：
-  `fastapi 0.115.6 | pydantic 2.14.4 | httpx 0.28.1 | uvicorn 0.34.0`。
+### 4. 旧库启动升级（B3）
+`app/db.py::upgrade_existing_orders` 在 `app/main.py` 的 lifespan 中
+（`init_db + seed_demo` 之后）执行一次全量核对：
 
-### 2. 自动化自测：`tests/selftest.py`
+- 纠正历史版本遗留的失真条目（换稿/冲突退回待验、冲突列稿号暂停报验）；
+- 保留全部报验记录、`reported_draft_no` 指针与未受影响步骤的进度；
+- **幂等**：状态本就正确时零写入，第二次执行校正条数为 0；校正条数会打印到启动日志。
 
-命令：`./.venv/bin/python tests/selftest.py`（最终代码、含本地化 /docs 改动后复跑）
+### 5. 并发健壮性（实测中发现并修复）
+真实多线程 uvicorn 下，SQLite 默认 `check_same_thread=True` 会在连接跨线程使用时
+抛 500。`app/db.py::connect` 改为 `check_same_thread=False`——每请求经 `get_db()`
+取得独立连接，不存在两线程共享同一连接，关闭该限制安全。
+
+> 数据模型（8 张表）、API 路径、请求/响应字段均未变更；冲突/无稿/换稿的既有
+> 409 语义与“报验只收当下唯一稿号”规则保持不变。
+
+## 三、实际改动文件
 
 ```
-== 场景 0：服务、/docs 与种子数据 ============  18 项 PASS
-== 场景 1：批次交叠 / 闭区间边界 / 领单冲突 /
-          失败回滚 / 解冲突 ==================  67 项 PASS
-== 场景 2：领单后换稿 / 已报验转回待验 /
-          其余保留 / 再冲突 / 持久化 ==========  22 项 PASS
-结果：107 项通过，0 项失败（exit=0）
+app/services.py  重算内核抽取；普通稿发稿联动重算（同事务、失败回滚）；
+                 BEGIN IMMEDIATE；读时一致性核对（按单 + 列表单事务）
+app/db.py        connect 关闭 check_same_thread；新增 upgrade_existing_orders 旧库升级
+app/main.py      lifespan 接入启动升级并打印校正条数；更新 /docs 业务规则说明
+README.md        同步普通稿联动、读一致性、旧库升级与新测试说明
+tests/selftest.py           新增场景 3（普通稿联动/失败原子/列表一致性）、
+                            场景 4（旧库升级纠正+幂等+记录保留），107 → 150 项断言
+tests/concurrency_check.py  新增：真实 HTTP 多线程读写一致性压测
+tests/repro_bugs.py         新增：B1/B2 缺陷复现（修复后通过）
+tests/selftest_output.txt   重生成（150 PASS；该文件被 .gitignore 忽略）
+tests/demo_run.log          重生成：21 步真实 HTTP 演示日志
 ```
 
-两个指定自测主题的关键断言均通过，摘录：
+## 四、实测结果（本沙箱真实执行）
 
-- **批次交叠**：`T-C1` 范围 B02–B08 替代 `D-POWER-G01`；`T-C2` 范围 B05–B10 替代同一通用稿。
-  - B02→唯一 `T-C1`（含首）；B08→`["T-C1","T-C2"]` 冲突（C1 含尾且 C2 含首）；
-  - B05→冲突 `["T-C1","T-C2"]`；B09→唯一 `T-C2`；B10→唯一 `T-C2`（含尾）；B01→通用稿；
-  - 对 B05 柜领单：POWER `status=pending / resolve_state=conflict / conflict_draft_nos=[T-C1,T-C2] / can_report=false`；
-  - 冲突态用任一稿报验均 `409 step_not_reportable`，响应回列冲突稿号；同单 LIGHT 报验成功（冲突不连坐）；
-  - `T-C3` 仅 B05 点名同时替代 T-C1/T-C2（区间 [5,5] 落在两者 [2,8]/[5,10] 内）→ B05 恢复唯一 T-C3；
-    而 **B08 仍为 T-C1/T-C2 冲突**，证明替代严格限定在给定范围。
-- **领单后换稿**：柜 T-SWAP（B03）领单 → POWER 报 `D-POWER-G01`、LIGHT 报 `D-LIGHT-G01`（2 条记录）；
-  发 `S-POWER-S1`（B01–B05 替代通用稿）后，发布响应 `changes` 仅 1 条：POWER `reported→pending`、
-  `active_draft_no=S-POWER-S1`，原因“更正换稿：已报验步骤转回待验”；LIGHT 仍 `reported/D-LIGHT-G01`；
-  旧记录与 `reported_draft_no=D-POWER-G01` 保留；用旧稿报验 `409 draft_mismatch`（expected S-POWER-S1），
-  用新稿报验成功（记录 3 条）；再发交叠稿 S2（B03–B04）后，已报验 S1 的步骤变为
-  `pending + conflict [S-POWER-S1,S-POWER-S2]`（即“转回待验”且暂停报验）；
-  冲突期间一次越界更正（B01–B09 替代范围仅 B01–B05 的 S1）被 `400 range_outside_replaced` 拒绝，
-  冲突集合与 3 条记录不变；S3（仅 B03 替代 S1/S2）解除冲突并报验成功（记录 4 条）；
-  新建第二个 TestClient 打开同一 SQLite 文件，单据、状态、4 条记录、S1/S2/S3 稿全部完整（持久化通过）。
-- **失败原子性**：越界范围、异步骤点名（POWER 更正点名 LIGHT 稿）、稿不存在、区间倒置、
-  稿号重复（409）、空替代清单（422）共 6 类非法发布后，稿库数量不变、无失败稿号落库、
-  报验记录数不变、原单冲突/进度原样。
+环境：Linux 6.8、Python 3.11.2；无 Docker/容器引擎（限制见第五节），
+用 `python -m venv` + `get-pip.py` 引导并按 `requirements.txt` 钉版安装
+fastapi 0.115.6 / pydantic 2.14.4 / httpx 0.28.1 / uvicorn 0.34.0。
 
-### 3. 真实 HTTP 全流程：uvicorn + `scripts/demo.sh`
+### 1. 自动化自测 `tests/selftest.py`：150/150 通过，0 失败
 
-以与容器相同的启动命令 `/workspace/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000`
-在后台启动，执行 `bash scripts/demo.sh`（exit=0，完整输出 `tests/demo_run.log`）。21 次调用的 HTTP 序列：
+- 原 107 项（种子/边界/交叠冲突/失败原子/换稿回退/持久化）**无回归全通过**；
+- 新增场景 3（43 项中的主体）断言：普通稿 B04–B06 与通用稿在 B05 交叠后，
+  已报验 POWER 立刻 `reported→pending/conflict`、稿号 `[D-POWER-G01, T-PD-S1]`、
+  `can_report=false`；同柜两单解析状态一致；汇总与明细吻合；冲突报验 409 回列稿号；
+  不涉及本柜批次的普通稿不动 LIGHT 的 `reported` 进度；重复稿号 409 后稿库/冲突集合/
+  记录数全部不变（原子回滚）；
+- 新增场景 4：先构造“旧版本直接插普通稿不重算”的失真库（条目 `reported/unique`
+  而实际两稿冲突），重启应用后 POWER 自动校正为 `pending/conflict` 并列稿号，
+  `reported_draft_no` 历史指针与全部报验记录保留，未受影响的 LIGHT 仍 `reported`，
+  再次查询状态稳定（幂等）。
 
-```
-0 重置            200
-1 health          200
-2 batches         200
-3 steps           200
-4 cabinets        200
-5 drafts          200
-6 领单 CAB-201    201   → order id=1 (WO-20261204060045-2771, 批次 B05)
-7 报验 POWER/通用稿 200
-8 报验 LIGHT       200
-9 发 CORR-DEMO-01(B02–B08 替代通用) 201
-   → changes[0]: POWER reported→pending, active=CORR-DEMO-01
-10 查单           200  (POWER pending/unique/CORR-DEMO-01；LIGHT 仍 reported)
-11 按 CORR-DEMO-01 复检 200
-12 发 CORR-DEMO-02(B05–B10 替代通用) 201
-13 查单           200  (POWER pending/conflict, 冲突稿号 [CORR-DEMO-01, CORR-DEMO-02])
-14 冲突态报 CORR-DEMO-01 → 409 step_not_reportable（resolution.draft_nos 回列两份）
-15 越界更正(B01–B10 点名 CORR-DEMO-01[B02–B08]) → 400 range_outside_replaced
-    错误信息明确：“更正范围 B01~B10（序号 1~10）必须落在被替代稿 CORR-DEMO-01 的适用范围内 [B02 ~ B08]”
-16 查单           200  (POWER 仍为 [CORR-DEMO-01,CORR-DEMO-02] 冲突；LIGHT 仍 reported)
-17 发 CORR-DEMO-03(仅 B05，点名替代 01+02) 201
-   → changes: POWER conflict→unique, active=CORR-DEMO-03
-18 查单           200  (POWER pending/unique/CORR-DEMO-03)
-19 按 CORR-DEMO-03 报验 200
-20 报验记录       200  (4 条：通用稿 POWER 初检、LIGHT、CORR-DEMO-01 复检、CORR-DEMO-03 终检；旧记录全保留)
-```
+### 2. 缺陷复现 `tests/repro_bugs.py`：修复后全部通过
 
-合计 19 个 2xx + 1 个预期 409 + 1 个预期 400，与设计完全一致。
+修复前 B1 输出 `status=reported resolve=unique ... conflicts=[]`（失真），
+修复后输出 `status=pending resolve=conflict conflicts=['D-POWER-G01','P-SCOPED-01']`，
+再报通用稿 `409 step_not_reportable` 且不新增记录，`summary.conflict=1`。
 
-### 4. 页面与静态资源实测
+### 3. 真实 HTTP 并发一致性压测 `tests/concurrency_check.py`
 
-- `GET /docs` → **200**，HTML 引用 `/static/swagger/swagger-ui-bundle.js` 与 `/static/swagger/swagger-ui.css`，页面无 jsdelivr 引用；
-- `GET /static/swagger/swagger-ui-bundle.js` → 200 `text/javascript`，1,806,268 字节；
-  `swagger-ui.css` → 200 `text/css`，205,828 字节（CSS 内图标均为 data-URI，自包含）；
-- `GET /redoc` → 200（保留 FastAPI 默认 CDN 版）；`GET /` 中文演示首页 → 200；`GET /openapi.json` → 200，含全部新路径。
-
-### 5. SQLite 落库核对（演示库 `data/step_sheet.db`，直接查询）
+对运行中的 uvicorn：4 个读线程高频 `GET /api/orders`（含逐单明细），1 个写线程
+串行发布 3 份更正 + 2 份普通稿，同柜 4 张单。断言每次响应内
+(a) 同柜同步骤跨单的稿解析维度（`resolve_state/active_draft_no/冲突稿号`）完全一致；
+(b) 每张单 `summary` 与 `items` 明细严格吻合。
 
 ```
-batches 10 | steps 4 | cabinets 3 | drafts 7 | supersessions 4
-orders 1 | order_items 4 | inspection_records 4
-替代链：
-  D-POWER-G01(id5) ← CORR-DEMO-01(id9)  区间 seq 2..8  (B02..B08)
-  D-POWER-G01(id5) ← CORR-DEMO-02(id10) 区间 seq 5..10 (B05..B10)
-  CORR-DEMO-01(id9) ← CORR-DEMO-03(id11) 区间 seq 5..5  (B05)
-  CORR-DEMO-02(id10) ← CORR-DEMO-03(id11) 区间 seq 5..5  (B05)
-报验记录稿号序列：D-POWER-G01 → D-LIGHT-G01 → CORR-DEMO-01 → CORR-DEMO-03
+完成：列表/明细响应核对 90~160 次，覆盖单据 72~128 单次
+✓ 所有响应内同柜跨单状态一致、汇总与明细吻合，无新旧稿混合视图
+✓ 终态：4 张单 POWER 均为唯一稿 CC-03，GLASS 均为普通稿冲突
+服务端日志：无 error / traceback / 500
 ```
 
-### 6. Docker Compose 交付物的校验与限制（如实说明）
+### 4. 真实旧库升级实测（任务点名场景）
 
-- 本沙箱**没有任何容器运行时**：`docker / podman / nerdctl / ctr / docker-compose` 均不存在，
-  无 `/var/run/docker.sock`、`DOCKER_HOST` 未设置，且当前用户 uid=1001 无 sudo、无法安装引擎。
-  因此**未能在本机实际执行 `docker compose up --build`**（不谎称已构建）。
-- 已做的等价验证：
-  - `docker-compose.yml` 经 PyYAML 解析通过：服务 `step-api`、`8000:8000`、`STEP_DB_PATH=/data/step_sheet.db`、
-    命名卷 `tour-exhibit-step-data`、healthcheck 完整；
-  - Dockerfile 的运行命令与本机实测命令完全相同（`uvicorn app.main:app --host 0.0.0.0 --port 8000`），
-    且 `requirements.txt` 钉版依赖已在同版本 Python 3.11  venv 中实际安装并跑通全部测试与演示；
-  - Dockerfile 健康检查的 `python -c "urllib ... /api/health"` 逻辑与已验证的 `/api/health` 一致；
-  - `.dockerignore` 已排除 `.venv/data/.git/__pycache__/日志`，`app/static`、`tests/selftest.py`、`scripts/demo.sh` 会进入镜像。
-- 在有 Docker 的环境执行以下命令即可完成最终验收（预计构建需访问 PyPI）：
+备份随仓库的 `data/step_sheet.db`，用独立连接模拟旧版本插入一份 B04–B06 的
+POWER 普通稿但不重算（制造 `reported/unique/CORR-DEMO-03` 的失真快照，而 B05
+实际已有 `CORR-DEMO-03` 与普通稿两份有效稿），再以该库启动 uvicorn：
 
-  ```bash
-  cd /workspace
-  docker compose up --build
-  # 浏览器打开 http://localhost:8000/docs ，或：
-  docker compose run --rm step-api python tests/selftest.py
-  bash scripts/demo.sh
-  ```
+```
+[startup] 已校正 1 个与当下已生效稿不一致的历史步骤条目
+GET /api/orders/1 →
+  summary: {total:4, reported:1, pending:3, conflict:1, no_draft:0}
+  POWER   pending conflict conflicts=[CORR-DEMO-03, LEGACY-PLAIN-POWER] can_report=False
+          reported_ptr=CORR-DEMO-03（历史指针保留）
+  LIGHT   reported unique  D-LIGHT-G01（未受影响，进度保留）
+  GLASS / CLIMATE 维持原 pending/unique
+GET /api/orders/1/records → 4 条报验记录全保留：
+  D-POWER-G01 → D-LIGHT-G01 → CORR-DEMO-01 → CORR-DEMO-03
+再次启动升级校正条数 = 0（幂等）
+```
 
-## 四、余项与已知限制
+### 5. 全流程演示 `scripts/demo.sh`：exit=0
 
-1. **Docker 实机启动待在带 Docker 的环境复验**：本沙箱无容器引擎，镜像构建/Compose 启动未实际执行；
-   应用本身、依赖版本、启动命令、健康检查与 Compose 配置均已逐项等价验证。
-2. **无鉴权/多用户**：按题面为内网演示与作业 API，未加登录、权限与操作审计（报验人字段为自由文本）；
-   `/api/admin/reset` 可清库，生产化时应移除或加保护。
-3. **步骤目录为种子固定 4 步**：目前通过 `steps` 表维护，未提供步骤增删接口（题面只要求按步骤发稿/报验）；
-   新增步骤可直接插表或后续补 `POST /api/steps`。
-4. **批次/展柜录入接口已具备但无批量导入**；批次序号 `seq` 需调用方保证与批次号顺序一致（已有唯一约束与重复校验）。
-5. **`/redoc` 与 `/docs` 的 favicon 仍有一个 FastAPI 官方 CDN 图标外链**：不影响 Swagger 功能与离线渲染
-   （核心 JS/CSS 已本地化）；如需完全离线零外链，可再 vendor 一个 favicon 并替换链接。
-6. **并发写**：SQLite + 每请求独立连接 + 30s busy timeout，更正发布为单事务；高并发场景建议后续加
-   `BEGIN IMMEDIATE` 或切换 PostgreSQL。当前演示/单馆保养规模无问题。
-7. **未做 git commit**：按约定仅在用户明确要求时提交；当前全部成果在工作区未跟踪状态，
-   可随时 `git add` 后提交（提交信息可按仓库规范附带 Co-Authored-By）。
+21 次真实 HTTP 调用 = 19 个 2xx + 1 个预期 `409 step_not_reportable`
++ 1 个预期 `400 range_outside_replaced`，与既有设计一致（日志见 `tests/demo_run.log`）。
+另手工验证普通稿发布返回 `changes_count=1`、原因“发稿后出现多稿冲突…”，
+以及普通稿重复稿号 409 后稿库数量、冲突集合、报验记录数均不变。
 
-## 五、结论
+### 6. /docs 与静态资源
 
-题面全部业务规则均已实现并有自动化与真实 HTTP 双重实测支撑：**107/107 自测断言通过**，
-**21 步 curl 演示状态码与业务结果全部符合预期**，两个指定重点（**批次交叠冲突**、
-**领单后换稿回退**）在 `tests/selftest.py` 场景 1/2 中分别完整覆盖，
-失败发布原子性、范围级替代、闭区间边界、进度保留与 SQLite 持久化均有断言与日志证据；
-Docker Compose 与离线 `/docs` 已按交付标准写好，仅剩在具备 Docker 的环境执行一次 `docker compose up --build` 的最终复验。
+`GET /docs` → 200，引用本地 `/static/swagger/swagger-ui-bundle.js`（1,806,268B）
+与 `swagger-ui.css`（205,828B），页面 jsdelivr 外链数 0，离线可用；
+`/openapi.json` 含全部路径；`/api/health` → 200。
+
+### 7. 配置与静态校验
+
+`py_compile` 全部通过；`docker-compose.yml` 经 PyYAML 解析，服务 `step-api`、
+`8000:8000`、`STEP_DB_PATH=/data/step_sheet.db`、命名卷 `step-data:/data`、
+healthcheck 均完整；Dockerfile 启动命令与本机实测一致
+（`uvicorn app.main:app --host 0.0.0.0 --port 8000`）。
+
+## 五、余项与已知限制
+
+1. **Docker 实机启动仍待带容器引擎的环境复验**：本沙箱无 docker/podman，
+   未实际执行 `docker compose up --build`（不谎称已构建）。已做等价验证：
+    compose/Dockerfile 解析通过、依赖同版本安装、启动命令与健康检查逻辑一致、
+   应用在本机 uvicorn 上跑通全部测试与压测。有 Docker 时执行：
+   ```bash
+   docker compose up --build
+   docker compose run --rm step-api python tests/selftest.py
+   bash scripts/demo.sh          # 另开终端
+   ```
+2. **读时核对采用“校正并持久化”策略**：`GET` 接口在发现快照失真时会写回修正
+   （单事务、仅改受影响条目）。这保证后续读取与汇总始终正确、且让旧库自愈；
+   代价是纯读请求在首次发现漂移时产生一次写。演示/单馆规模下无性能问题；
+   若未来要求读绝对不写，可改为只读派生视图（不回写），语义等价。
+3. **无鉴权/多用户、无步骤增删接口、无批量导入**：沿用基线限制；
+   `/api/admin/reset` 仍可清库，生产化应加保护。
+4. **并发写规模**：SQLite + 每请求独立连接 + 30s busy timeout + `BEGIN IMMEDIATE`，
+   多写者串行化、读不阻塞；高并发写场景建议后续迁移 PostgreSQL。
+5. **未做 git commit**：按约定仅在用户明确要求时提交，当前改动保留在工作区。
+
+## 六、结论
+
+三类缺陷均已修复并经自动化、真实 HTTP、并发压测与真实旧库升级四重实测验证：
+**自测 150/150 通过、原 107 项零回归、并发 90~160 次响应零混合、旧库失真条目
+启动即纠正且报验记录与未受影响进度完整保留、失败发布严格原子回滚**。
+普通稿与更正稿现在遵循同一套“发稿即同事务重算、冲突列稿号暂停报验、
+读路径同事务核对”的规则，一次列表查询的所有步骤与汇总稳定对应同一份已生效状态。

@@ -7,9 +7,13 @@
 3. 更正区间必须包含首尾批次，且完整落在每份被替代稿的适用区间内。
 4. 领单/报验/发布后重算都走同一个 resolve_effective_drafts()：
    取“本柜批次适用且未被（区间内）替代”的稿；0 份=无稿，>=2 份=冲突。
-5. 报验只接受当下唯一可用稿号；更正发布在同一事务内重算全部步骤单，
-   已报验且稿未变 -> 保留 reported；换稿/冲突 -> 回到 pending（冲突同时暂停报验）。
-6. 任何校验/写入失败都回滚，原单与进度不变。
+5. 报验只接受当下唯一可用稿号；普通稿/更正稿发布都在同一事务内重算全部
+   步骤单，已报验且稿未变 -> 保留 reported；换稿/冲突 -> 回到 pending
+   （冲突同时暂停报验并列冲突稿号）。
+6. 任何校验/写入失败都回滚，原稿与原进度不变。
+7. 读路径（查单/列表/汇总）在同一事务内按“当下已生效稿”逐条目核对存储快照，
+   发现失真就地校正（仅校正受影响条目，报验记录与未受影响进度原样保留），
+   保证一次列表查询中的所有步骤与汇总对应同一份已生效状态。
 """
 from __future__ import annotations
 
@@ -39,6 +43,16 @@ class BizError(Exception):
         data: dict[str, Any] = {"code": self.code, "message": self.message}
         data.update(self.extra)
         return data
+
+
+def begin_immediate(conn: sqlite3.Connection) -> None:
+    """显式开启写事务并立刻拿写锁，避免并发发布之间互相错读半生效状态。
+
+    Python sqlite3 默认在首次 DML 时隐式 BEGIN；这里统一改为 BEGIN IMMEDIATE，
+    使“写稿 + 重算”全程持锁、原子提交，读连接在提交前后都只能看到完整状态。
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +239,15 @@ def item_to_dict(row: sqlite3.Row, step_name: str | None = None) -> dict[str, An
 
 
 def order_to_dict(conn: sqlite3.Connection, order_id: int) -> dict[str, Any]:
+    # 读前核对：把该单条目快照校正到当下已生效稿，再在同一连接上读出，
+    # 保证 items 与 summary 基于同一份已生效状态（不会新旧稿混显）。
+    reconcile_order_items(conn, order_id)
+    return _order_dict_without_reconcile(conn, order_id)
+
+
+def _order_dict_without_reconcile(
+    conn: sqlite3.Connection, order_id: int
+) -> dict[str, Any]:
     order = conn.execute(
         """
         SELECT o.*, c.name AS cabinet_name, c.location AS cabinet_location,
@@ -329,14 +352,25 @@ def create_order(conn: sqlite3.Connection, payload: OrderCreate) -> dict[str, An
 
 
 def list_orders(conn: sqlite3.Connection, cabinet_no: str | None = None) -> list[dict[str, Any]]:
-    if cabinet_no:
-        rows = conn.execute(
-            "SELECT id FROM orders WHERE cabinet_no = ? ORDER BY id DESC",
-            (cabinet_no,),
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT id FROM orders ORDER BY id DESC").fetchall()
-    return [order_to_dict(conn, r["id"]) for r in rows]
+    # 整个列表查询在同一事务内完成“全量核对 + 逐单读取”：
+    # 一次查询中的所有步骤与汇总都对应同一份已生效状态，
+    # 不会出现同柜两张单一张新稿、一张旧稿的混合视图。
+    begin_immediate(conn)
+    try:
+        reevaluate_items(conn, publish_kind="correction")
+        if cabinet_no:
+            rows = conn.execute(
+                "SELECT id FROM orders WHERE cabinet_no = ? ORDER BY id DESC",
+                (cabinet_no,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT id FROM orders ORDER BY id DESC").fetchall()
+        result = [_order_dict_without_reconcile(conn, r["id"]) for r in rows]
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +513,7 @@ def create_cabinet(conn: sqlite3.Connection, payload) -> dict[str, Any]:
 
 
 def create_plain_draft(conn: sqlite3.Connection, payload: DraftCreate) -> dict[str, Any]:
+    # ---- 1) 校验（只读阶段，失败不产生任何写入） ----
     require_step(conn, payload.step_code)
     if conn.execute("SELECT 1 FROM drafts WHERE draft_no = ?", (payload.draft_no,)).fetchone():
         raise BizError(409, "draft_no_exists", f"稿号已存在：{payload.draft_no}")
@@ -494,23 +529,37 @@ def create_plain_draft(conn: sqlite3.Connection, payload: DraftCreate) -> dict[s
         if rs > re_:
             raise BizError(400, "invalid_range", "起始批次序号大于结束批次序号")
 
-    conn.execute(
-        """
-        INSERT INTO drafts
-            (draft_no, step_code, kind, title, content,
-             range_start_seq, range_end_seq, created_by)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            payload.draft_no, payload.step_code, payload.kind, payload.title,
-            payload.content, rs, re_, payload.created_by,
-        ),
-    )
-    conn.commit()
+    # ---- 2) 事务写入：普通稿 + 全量步骤单重算同一事务提交 ----
+    # 普通批次稿可能与通用稿/既有稿在某些批次交叠成多稿，或直接成为新的唯一稿；
+    # 因此与更正稿一样，发稿即按同一套规则重算：换稿/冲突的步骤退回待验，
+    # 冲突列出稿号并暂停报验，未受影响进度与报验记录保留。任一失败整体回滚。
+    try:
+        begin_immediate(conn)
+        cur = conn.execute(
+            """
+            INSERT INTO drafts
+                (draft_no, step_code, kind, title, content,
+                 range_start_seq, range_end_seq, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.draft_no, payload.step_code, payload.kind, payload.title,
+                payload.content, rs, re_, payload.created_by,
+            ),
+        )
+        new_id = int(cur.lastrowid)
+        changes = reevaluate_items(conn, publish_kind="draft")
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        if isinstance(exc, BizError):
+            raise
+        raise BizError(500, "draft_publish_failed", f"普通稿发布失败，已回滚：{exc}") from exc
+
     return draft_to_dict(
         conn,
-        conn.execute("SELECT * FROM drafts WHERE draft_no = ?", (payload.draft_no,)).fetchone(),
-    )
+        conn.execute("SELECT * FROM drafts WHERE id = ?", (new_id,)).fetchone(),
+    ) | {"changes": changes, "changes_count": len(changes)}
 
 
 def list_drafts(conn: sqlite3.Connection, step_code: str | None = None) -> list[dict[str, Any]]:
@@ -525,29 +574,76 @@ def list_drafts(conn: sqlite3.Connection, step_code: str | None = None) -> list[
 
 
 # ---------------------------------------------------------------------------
-# 更正发布 + 发布后全量重算（同一事务）
+# 发布后重算 / 读时一致性核对（共用同一套单条目重算规则）
 # ---------------------------------------------------------------------------
 
-def _change_reason(old: sqlite3.Row, new_status: str, res: dict[str, Any]) -> str:
+def _change_reason(
+    old: sqlite3.Row, new_status: str, res: dict[str, Any], *, publish_kind: str = "correction"
+) -> str:
+    noun = "发稿" if publish_kind == "draft" else "更正"
     if old["status"] == "reported" and new_status == "pending":
         if res["state"] == "unique":
-            return "更正换稿：已报验步骤转回待验，需按新稿重新报验"
+            return f"{noun}换稿：已报验步骤转回待验，需按新稿重新报验"
         if res["state"] == "conflict":
-            return "更正后出现多稿冲突：已报验步骤转回待验并暂停报验，等待冲突处理"
-        return "更正后无可用稿：已报验步骤转回待验并暂停报验"
+            return f"{noun}后出现多稿冲突：已报验步骤转回待验并暂停报验，等待冲突处理"
+        return f"{noun}后无可用稿：已报验步骤转回待验并暂停报验"
     if res["state"] == "conflict":
-        return "更正后该步出现多份可用稿，列出冲突稿号并暂停报验"
+        return f"{noun}后该步出现多份可用稿，列出冲突稿号并暂停报验"
     if res["state"] == "no_draft":
-        return "更正后该步无适用稿，暂停报验"
+        return f"{noun}后该步无适用稿，暂停报验"
     if old["resolve_state"] != "unique" and res["state"] == "unique":
         return "冲突/无稿状态解除，恢复唯一可用稿，可继续报验"
     return "可用稿更新"
 
 
-def reevaluate_all_items(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """更正写入后重算全部步骤单的全部步骤项，返回发生变化的明细。"""
-    rows = conn.execute(
-        """
+def _desired_item_state(res: dict[str, Any], current: sqlite3.Row) -> dict[str, Any]:
+    """按当下解析结果与该条目当前进度，计算“应有”的存储状态。
+
+    统一规则（普通稿、更正稿、读时核对、旧库升级都走这里）：
+    - unique 且已报验稿仍是这份唯一稿 -> 保留 reported；
+    - unique 但换稿（或从未报验）-> pending，指向新稿；
+    - conflict / no_draft -> 一律 pending，冲突时回列全部冲突稿号并暂停报验；
+    - 任何情况下都不改动 reported_draft_no（报验历史指针）与 inspection_records。
+    """
+    if res["state"] == "unique":
+        new_active = res["draft_no"]
+        if current["status"] == "reported" and current["reported_draft_no"] == new_active:
+            new_status = "reported"
+        else:
+            new_status = "pending"
+        return {
+            "status": new_status,
+            "resolve_state": "unique",
+            "active_draft_no": new_active,
+            "conflict_draft_nos": "[]",
+        }
+    if res["state"] == "conflict":
+        return {
+            "status": "pending",
+            "resolve_state": "conflict",
+            "active_draft_no": None,
+            "conflict_draft_nos": json.dumps(res["draft_nos"], ensure_ascii=False),
+        }
+    return {
+        "status": "pending",
+        "resolve_state": "no_draft",
+        "active_draft_no": None,
+        "conflict_draft_nos": "[]",
+    }
+
+
+def _item_drifted(current: sqlite3.Row, desired: dict[str, Any]) -> bool:
+    return (
+        current["status"] != desired["status"]
+        or current["resolve_state"] != desired["resolve_state"]
+        or (current["active_draft_no"] or None) != (desired["active_draft_no"] or None)
+        or (current["conflict_draft_nos"] or "[]") != desired["conflict_draft_nos"]
+    )
+
+
+def _load_item_rows(conn: sqlite3.Connection, order_id: int | None = None):
+    """取全部（或指定单的）步骤条目，并带上柜批次序号与步骤名，供重算/核对。"""
+    sql = """
         SELECT i.*, o.order_no, o.cabinet_no,
                b.seq AS batch_seq, b.code AS batch_code,
                s.name AS step_name
@@ -556,45 +652,35 @@ def reevaluate_all_items(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         JOIN cabinets c ON c.cabinet_no = o.cabinet_no
         JOIN batches b  ON b.code = c.batch_code
         JOIN steps s    ON s.code = i.step_code
-        ORDER BY o.id ASC, s.seq ASC
-        """
-    ).fetchall()
+    """
+    params: tuple[Any, ...] = ()
+    if order_id is not None:
+        sql += " WHERE i.order_id = ?"
+        params = (order_id,)
+    sql += " ORDER BY o.id ASC, s.seq ASC"
+    return conn.execute(sql, params).fetchall()
 
+
+def reevaluate_items(
+    conn: sqlite3.Connection,
+    *,
+    order_id: int | None = None,
+    publish_kind: str = "correction",
+) -> list[dict[str, Any]]:
+    """按当下已生效稿重算条目并落库；返回发生变化的明细列表（无变化为空列表）。
+
+    order_id=None 时重算全部步骤单（发稿/更正/旧库升级用）；
+    给定 order_id 时只重算该单（读时核对用）。重算只改 order_items 快照，
+    绝不触碰 inspection_records 与 reported_draft_no 历史指针。
+    """
+    rows = _load_item_rows(conn, order_id)
     changes: list[dict[str, Any]] = []
     for r in rows:
         res = resolution_public(
             resolve_effective_drafts(conn, r["step_code"], int(r["batch_seq"]))
         )
-
-        if res["state"] == "unique":
-            new_state = "unique"
-            new_active = res["draft_no"]
-            new_conf_json = "[]"
-            # 已报验且当下仍是同一份唯一稿 -> 进度保留；否则（换稿）转回待验。
-            if r["status"] == "reported" and r["reported_draft_no"] == new_active:
-                new_status = "reported"
-            else:
-                new_status = "pending"
-        elif res["state"] == "conflict":
-            new_state = "conflict"
-            new_active = None
-            new_conf_json = json.dumps(res["draft_nos"], ensure_ascii=False)
-            # 无论此前是否已报验，冲突后一律回到待验态；报验由接口按冲突拦截。
-            new_status = "pending"
-        else:
-            new_state = "no_draft"
-            new_active = None
-            new_conf_json = "[]"
-            new_status = "pending"
-
-        old_conf = r["conflict_draft_nos"] or "[]"
-        changed = (
-            r["status"] != new_status
-            or r["resolve_state"] != new_state
-            or (r["active_draft_no"] or None) != (new_active or None)
-            or old_conf != new_conf_json
-        )
-        if not changed:
+        desired = _desired_item_state(res, r)
+        if not _item_drifted(r, desired):
             continue
 
         conn.execute(
@@ -607,7 +693,13 @@ def reevaluate_all_items(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                    updated_at = datetime('now','localtime')
              WHERE id = ?
             """,
-            (new_status, new_state, new_active, new_conf_json, r["id"]),
+            (
+                desired["status"],
+                desired["resolve_state"],
+                desired["active_draft_no"],
+                desired["conflict_draft_nos"],
+                r["id"],
+            ),
         )
         changes.append(
             {
@@ -619,16 +711,33 @@ def reevaluate_all_items(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 "step_name": r["step_name"],
                 "item_id": r["id"],
                 "from_status": r["status"],
-                "to_status": new_status,
+                "to_status": desired["status"],
                 "from_resolve_state": r["resolve_state"],
-                "to_resolve_state": new_state,
-                "active_draft_no": new_active,
-                "conflict_draft_nos": json.loads(new_conf_json),
-                "can_report": new_state == "unique",
-                "reason": _change_reason(r, new_status, res),
+                "to_resolve_state": desired["resolve_state"],
+                "active_draft_no": desired["active_draft_no"],
+                "conflict_draft_nos": json.loads(desired["conflict_draft_nos"]),
+                "can_report": desired["resolve_state"] == "unique",
+                "reason": _change_reason(r, desired["status"], res,
+                                         publish_kind=publish_kind),
             }
         )
     return changes
+
+
+def reconcile_order_items(conn: sqlite3.Connection, order_id: int) -> int:
+    """读时一致性核对：把该单条目快照校正到当下已生效状态，返回校正条数。
+
+    在一个事务内完成“核对 + 校正 + 提交”，因此随后读出的 items 与 summary
+    必然对应同一份已生效状态；未失真的条目不动，报验记录与未受影响进度保留。
+    """
+    begin_immediate(conn)
+    try:
+        changes = reevaluate_items(conn, order_id=order_id, publish_kind="correction")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return len(changes)
 
 
 def publish_correction(conn: sqlite3.Connection, payload: CorrectionCreate) -> dict[str, Any]:
@@ -700,6 +809,7 @@ def publish_correction(conn: sqlite3.Connection, payload: CorrectionCreate) -> d
 
     # ---- 2) 事务写入：更正稿 + 范围级替代关系 + 全量重算 ----
     try:
+        begin_immediate(conn)
         cur = conn.execute(
             """
             INSERT INTO drafts
@@ -735,7 +845,7 @@ def publish_correction(conn: sqlite3.Connection, payload: CorrectionCreate) -> d
                 }
             )
 
-        changes = reevaluate_all_items(conn)
+        changes = reevaluate_items(conn, publish_kind="correction")
         conn.commit()
     except Exception as exc:  # 任何失败都整体回滚，沿用原单与进度
         conn.rollback()

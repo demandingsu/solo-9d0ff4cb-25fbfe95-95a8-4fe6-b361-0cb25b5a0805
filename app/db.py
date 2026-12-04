@@ -115,10 +115,15 @@ def default_db_path() -> Path:
 
 
 def connect(path: str | os.PathLike[str] | None = None) -> sqlite3.Connection:
-    """打开一个带 Row 工厂与外键约束的 SQLite 连接。"""
+    """打开一个带 Row 工厂与外键约束的 SQLite 连接。
+
+    check_same_thread=False：uvicorn 在线程池中处理请求，连接对象可能在
+    与创建线程不同的工作线程中使用；每个请求经 get_db() 取得的是独立连接，
+    不会有两个线程共享同一连接，因此关闭该限制是安全的。
+    """
     db_path = Path(path) if path is not None else default_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
@@ -230,3 +235,35 @@ def reset_demo(conn: sqlite3.Connection) -> dict[str, int]:
         "cabinets": conn.execute("SELECT COUNT(*) FROM cabinets").fetchone()[0],
         "drafts": conn.execute("SELECT COUNT(*) FROM drafts").fetchone()[0],
     }
+
+
+def upgrade_existing_orders(conn: sqlite3.Connection) -> int:
+    """旧库升级：把历史步骤单条目快照校正到当下已生效稿状态。
+
+    背景：早期版本发布【普通批次稿】不会重算已存在的步骤单，可能留下
+    “单据显示已报验/唯一稿，但当下其实已换稿或多稿冲突，再报却被 409 拒”
+    的失真条目。启动升级时按与发稿/读时核对完全相同的规则重算一遍：
+    - 换稿或出现冲突的步骤退回待验，冲突时回列冲突稿号并暂停报验；
+    - 已报验且仍是同一份唯一稿、以及未受影响的步骤，进度原样保留；
+    - inspection_records 报验记录与 reported_draft_no 历史指针一律不动。
+
+    幂等：状态本就正确的条目不会被更新；返回实际校正的条目数。
+    """
+    # 延迟导入避免 db ↔ services 循环依赖。
+    from .services import begin_immediate, reevaluate_items
+
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_items'"
+    ).fetchone() is None:
+        return 0
+    if conn.execute("SELECT COUNT(*) FROM order_items").fetchone()[0] == 0:
+        return 0
+
+    begin_immediate(conn)
+    try:
+        changes = reevaluate_items(conn, publish_kind="correction")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return len(changes)

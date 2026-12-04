@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import services
-from .db import connect, init_db, reset_demo, seed_demo
+from .db import connect, init_db, reset_demo, seed_demo, upgrade_existing_orders
 from .schemas import (
     BatchCreate,
     CabinetCreate,
@@ -43,11 +43,14 @@ API_DESC = """
    - 多于 1 份 → 返回 `conflict` 并列出全部冲突稿号，**暂停该步报验**；
    - 0 份 → `no_draft`，同样暂停。
 5. **报验**只接收该柜该步**当下唯一可用**的稿号，否则 409。
-6. 更正发布在同一事务内重算所有步骤单：
+6. **普通稿与更正稿一视同仁**：发稿即在同一事务内重算所有步骤单，
+   普通稿与受影响步骤的状态一起生效；发稿失败则原稿、原进度照旧（整体回滚）。
    - 已报验且当下仍是同一份唯一稿 → **保留进度**；
-   - 已报验但换了稿 / 出现冲突 / 无稿 → **转回待验**（冲突时同时暂停报验）；
-   - 其余步骤进度不变。
-7. 发稿（校验或写入）失败 → 事务回滚，**沿用原单与进度**。
+   - 已报验但换了稿 / 出现冲突 / 无稿 → **转回待验**（冲突时列出稿号并暂停报验）；
+   - 其余步骤进度不变，报验记录只追加、不删除。
+7. **查单/列表先做一致性核对**：一次查询中的所有步骤与汇总都对应同一份已生效状态，
+   不会出现同柜两张单一张新稿、一张旧稿；服务重启时也会纠正旧库里的失真条目。
+8. 发稿（校验或写入）失败 → 事务回滚，**沿用原单与进度**。
 
 可直接在 `/docs` 点 “Try it out” 按 `POST /api/admin/reset` → `POST /api/orders`
 → `POST /api/orders/{id}/items/{step}/report` → `POST /api/corrections` 的顺序演练。
@@ -60,6 +63,11 @@ async def lifespan(app: FastAPI):
     try:
         init_db(conn)
         seed_demo(conn)
+        # 旧库升级：纠正普通稿/更正发布后遗留的失真步骤单条目（幂等，
+        # 保留报验记录与未受影响进度）。新库无条目时返回 0，不产生写入。
+        upgraded = upgrade_existing_orders(conn)
+        if upgraded:
+            print(f"[startup] 已校正 {upgraded} 个与当下已生效稿不一致的历史步骤条目")
     finally:
         conn.close()
     yield

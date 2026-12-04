@@ -1,8 +1,9 @@
 # 巡展保养员步骤单 API
 
 巡展保养员**按柜号领取步骤单**的后端服务：FastAPI + SQLite，管理展柜出厂批次、
-步骤稿（通用稿 / 更正稿）与报验记录，实现批次范围级更正替代、交叠冲突拦截、
-领单后换稿自动回退与发布事务原子性。
+步骤稿（通用稿 / 普通批次稿 / 更正稿）与报验记录，实现批次范围级更正替代、
+交叠冲突拦截、领单后换稿自动回退、**普通稿发稿联动重算**、**查单/列表读一致性
+核对**与发布事务原子性，并在启动时**纠正旧库遗留的失真步骤单**。
 
 ## 快速开始（Docker Compose，推荐）
 
@@ -56,11 +57,15 @@ BASE_URL=http://127.0.0.1:8000 bash scripts/demo.sh
 .venv/bin/python tests/selftest.py
 ```
 
-107 项断言，覆盖：种子与 /docs、闭区间首尾边界（B02/B08/B09/B10）、
+150 项断言，覆盖：种子与 /docs、闭区间首尾边界（B02/B08/B09/B10）、
 两份更正区间交叠列出冲突稿号、冲突暂停报验、六类非法发布全部 4xx 且原子回滚、
 领单后换稿导致已报验步骤转回待验、其余步骤进度保留、旧记录保留、
-已报验步骤再遇冲突、解冲突更正、SQLite 持久化。最近一次结果：**107 通过 / 0 失败**
-（输出快照见 `tests/selftest_output.txt`，真实 HTTP 演示日志见 `tests/demo_run.log`）。
+已报验步骤再遇冲突、解冲突更正、SQLite 持久化，以及本次修复新增的：
+**普通批次稿发稿即联动重算（冲突退回待验并列稿号、发稿失败原子回滚）、
+一次列表查询中同柜多单始终对应同一份已生效状态且汇总与明细一致、
+旧库启动升级纠正失真条目并保留报验记录与未受影响进度（幂等）**。
+另有 `tests/concurrency_check.py`（真实 HTTP 多线程读写一致性压测）与
+`tests/repro_bugs.py`（缺陷复现脚本，修复后全部通过）。
 
 ## 核心 API 一览
 
@@ -73,7 +78,7 @@ BASE_URL=http://127.0.0.1:8000 bash scripts/demo.sh
 | GET/POST | `/api/cabinets` | 展柜列表 / 录入（指定 `batch_code`） |
 | GET | `/api/cabinets/{cabinet_no}/resolution` | 预览某柜各步当下可用稿 |
 | GET | `/api/drafts?step_code=` | 步骤稿列表（含替代/被替代范围） |
-| POST | `/api/drafts` | 新建普通稿（通用范围留空，或给首尾批次） |
+| POST | `/api/drafts` | 新建普通稿（通用范围留空，或给首尾批次）；与受影响步骤状态同事务生效，返回重算明细 |
 | POST | `/api/corrections` | **发布更正稿**：区间 + 点名替代同一步旧稿清单 |
 | POST | `/api/orders` | 按柜号领步骤单，逐步解析稿 |
 | GET | `/api/orders` / `/api/orders/{id}` | 单据列表 / 明细（含每步状态与冲突稿号） |
@@ -92,8 +97,19 @@ BASE_URL=http://127.0.0.1:8000 bash scripts/demo.sh
 - 步骤项状态：`status` 为 `pending`（待验，冲突暂停时也是 pending）/ `reported`（已报验）；
   派生 `resolve_state` 为 `unique` / `conflict` / `no_draft`，`can_report` 仅在
   `unique` 时为 true。报验接口每次都实时重算，不以领单快照为准。
-- 更正发布与全量步骤单重算在**同一 SQLite 事务**内提交；失败整体回滚，
-  原单、状态与报验进度不变。
+- **普通稿与更正稿一视同仁**：`POST /api/drafts`（普通/批次稿）与
+  `POST /api/corrections`（更正稿）都在**同一事务**内完成「写稿 + 全量步骤单重算」，
+  稿与受影响步骤状态一起生效；普通批次稿若与通用稿/既有稿在某批次交叠，同样产生
+  多稿冲突。任一校验或写入失败即整体回滚，原稿、原单与原进度不变。
+- **查单/列表读一致性**：`GET /api/orders`、`GET /api/orders/{id}` 在返回前于同一
+  事务内按当下已生效稿核对条目快照，发现失真就地校正（仅改受影响条目），因此一次
+  列表查询中的所有步骤与 `summary` 汇总必然对应同一份已生效状态，同柜多张单不会
+  一张新稿、一张旧稿；未受影响进度与报验记录保留。
+- **旧库升级**：应用启动（lifespan）时调用一次全量核对，纠正历史版本遗留的失真
+  条目（典型为旧版普通稿不重算导致的“显示已报验、再报却被 409 拒”）。换稿或冲突
+  步骤退回待验、冲突列出稿号并暂停报验；已报验且稿未变的步骤、未受影响步骤的进度，
+  以及全部 `inspection_records` 报验记录与 `reported_draft_no` 历史指针均原样保留；
+  升级幂等，状态本就正确时不产生写入。
 - 重算规则：已报验且当下仍是同一份唯一稿 → 保留 `reported`；
   换稿 → 回 `pending` 指向新稿；冲突/无稿 → 回 `pending` 且 `resolve_state` 标记
   冲突/无稿，报验被 409 拦截；未涉及步骤不动。
@@ -102,12 +118,14 @@ BASE_URL=http://127.0.0.1:8000 bash scripts/demo.sh
 
 ```
 app/
-  main.py        # FastAPI 路由、异常处理、本地 /docs、首页
-  services.py     # 范围解析、替代校验、领单/报验/更正发布/全量重算
-  db.py           # SQLite schema、连接、种子与重置
+  main.py        # FastAPI 路由、异常处理、本地 /docs、首页、启动旧库升级
+  services.py     # 范围解析、替代校验、领单/报验/发稿/更正发布/全量重算/读时一致性核对
+  db.py           # SQLite schema、连接、种子、重置与旧库升级
   schemas.py      # Pydantic 请求模型
   static/swagger/ # 随包 vendored 的 Swagger UI 5 资源（离线 /docs）
-tests/selftest.py # 107 项端到端断言（TestClient + 临时库）
+tests/selftest.py        # 150 项端到端断言（TestClient + 临时库）
+tests/concurrency_check.py # 真实 HTTP 多线程读写一致性压测
+tests/repro_bugs.py      # 本次缺陷复现脚本（修复后通过）
 scripts/demo.sh   # 21 步真实 HTTP 全流程演示
 Dockerfile        # python:3.11-slim + uvicorn，含健康检查
 docker-compose.yml# 端口 8000 + 命名卷 + 健康检查
